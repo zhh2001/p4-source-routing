@@ -84,16 +84,22 @@ Device IDs are 1 through 4 for s1 through s4. Their P4Runtime endpoints are `127
 
 ## Prerequisites
 
-The project expects an existing Linux P4 development environment with:
+Install the following tools on Linux.
 
-- `p4c-bm2-ss` and the v1model include files;
-- BMv2 `simple_switch_grpc`;
-- Mininet, `iproute2`, `procps`, and `ethtool`;
-- Python 3 with Scapy;
-- Go matching the version declared in `go.mod`;
-- `make` and `sudo` access for Mininet integration tests.
+- `p4c-bm2-ss` and the v1model include files
+- BMv2 `simple_switch_grpc`
+- `iproute2`, `procps`, and `ethtool`
+- Python 3.10 or later with `venv` and `pip`
+- Go matching the version declared in `go.mod`
+- `make` and `sudo` access for running the topology and integration tests
 
-No separate controller framework is required; Go resolves the controller module versions recorded in `go.mod` and `go.sum`.
+Install [P4Net](https://github.com/zhh2001/p4net) and Scapy in a project environment. Activate it before running `make run` or `make test`.
+
+```sh
+python3 -m venv build/venv
+. build/venv/bin/activate
+python -m pip install -r requirements.txt
+```
 
 ## Build and run
 
@@ -103,25 +109,26 @@ Build the P4 pipeline and Go controller:
 make build
 ```
 
-Outputs are written under the ignored `build/` directory. Start all four BMv2 switches, configure them over P4Runtime, and enter the Mininet CLI with:
+Outputs are written under the ignored `build/` directory. Start the topology and open the P4Net CLI with `make run`.
 
 ```sh
 make run
 ```
 
-The fixed interface names and TCP service ports must be free before starting the topology.
+P4Net creates the two host namespaces and six links, then starts the four BMv2 switches in external-controller mode. The Go controller installs and verifies the pipeline and port entries before the prompt opens. The namespace names `h1` and `h2`, the switch interface names, and the TCP service ports must be free at startup.
 
-The packet utility provides the four deterministic route profiles. From the Mininet prompt, for example:
+Use `hosts` and `switches` to inspect the topology. Send packets on the two forward routes from `h1` and on the two reverse routes from `h2`.
 
 ```text
-mininet> net
-mininet> h1 python3 tools/source_route.py send upper demo-upper
-mininet> h1 python3 tools/source_route.py send lower demo-lower
-mininet> h2 python3 tools/source_route.py send reverse-upper demo-reverse
-mininet> h2 python3 tools/source_route.py send reverse-lower demo-reverse-lower
+p4net> hosts
+p4net> switches
+p4net> h1 cmd python3 tools/source_route.py send upper demo-upper
+p4net> h1 cmd python3 tools/source_route.py send lower demo-lower
+p4net> h2 cmd python3 tools/source_route.py send reverse-upper demo-reverse
+p4net> h2 cmd python3 tools/source_route.py send reverse-lower demo-reverse-lower
 ```
 
-Exiting the CLI stops the owned switch processes, removes the Mininet links, and deletes the temporary runtime directory.
+Enter `exit` to stop the switch processes and remove the links, host namespaces, and temporary log directory.
 
 ## Tests
 
@@ -135,7 +142,7 @@ The unit portion compiles P4 with warnings treated as errors, checks the P4Info 
 
 Packet tests cover both forward branches, both reverse branches, exact stack consumption, final decapsulation, per-hop TTL and IPv4 checksum, TCP and UDP transparency, multiplicity, invalid ports, empty and oversized stacks, malformed and truncated headers, route exhaustion, extra entries, TTL expiry, invalid IPv4 checksums and lengths, options, and fragments.
 
-Use `make test-unit` for the unprivileged checks and `make test-integration` for the privileged Mininet tests. `make clean` removes only `./build`.
+Use `make test-unit` for the unprivileged checks and `make test-integration` for the privileged tests. `make clean` removes `./build`, including `build/venv` if you created it there.
 
 ## Limitations
 

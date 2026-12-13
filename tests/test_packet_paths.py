@@ -7,16 +7,19 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 
+from p4net import Network
+
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "mininet"))
+sys.path.insert(0, str(ROOT / "network"))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from topology import SourceRoutingNetwork  # noqa: E402
+from topology import configure_network, topology  # noqa: E402
 from source_route import (  # noqa: E402
     ETHERTYPE_IPV4,
     ETHERTYPE_SOURCE_ROUTE,
@@ -117,14 +120,6 @@ class PathCapture:
 class FrameCapture:
     links: dict[str, list[bytes]]
     delivered_payloads: list[bytes]
-
-
-def runtime_arguments():
-    return {
-        "controller": ROOT / "build" / "controller",
-        "p4info": ROOT / "build" / "source_routing.p4info.txtpb",
-        "device_config": ROOT / "build" / "source_routing.json",
-    }
 
 
 def internet_checksum(data):
@@ -330,29 +325,17 @@ def contains_ipv4_identity(frame, path, payload):
     return False
 
 
-def stop_process(process):
-    if process is None or process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=1.0)
-
-
 class PacketPathTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if os.geteuid() != 0:
             raise RuntimeError("packet-path tests require root privileges")
-        cls.runtime = SourceRoutingNetwork(**runtime_arguments())
-        try:
-            cls.runtime.start()
-        except BaseException:
-            cls.runtime.close()
-            raise
-        cls.addClassCleanup(cls.runtime.close)
+        log_dir = tempfile.TemporaryDirectory(prefix="p4-source-routing-")
+        cls.addClassCleanup(log_dir.cleanup)
+        cls.net = Network(topology, external_controller=True, log_dir=Path(log_dir.name))
+        cls.addClassCleanup(cls.net.stop)
+        cls.net.start()
+        configure_network(cls.net)
 
     def capture_case(
         self,
@@ -365,7 +348,6 @@ class PacketPathTest(unittest.TestCase):
         receiver_operation="receive",
     ):
         path = PATHS[path_name]
-        receiver = None
         selector = selectors.DefaultSelector()
         frames = {link: [] for link in LINK_INTERFACES}
 
@@ -383,7 +365,7 @@ class PacketPathTest(unittest.TestCase):
                     capture.setblocking(False)
                     selector.register(capture, selectors.EVENT_READ, link)
 
-                destination = self.runtime.net.get(path["destination_host"])
+                destination = self.net.host(path["destination_host"])
                 receiver_arguments = [
                     sys.executable,
                     str(ROOT / "tools" / "source_route.py"),
@@ -398,37 +380,30 @@ class PacketPathTest(unittest.TestCase):
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
                 )
+                sockets.enter_context(receiver.stdout)
+                sockets.enter_context(receiver.stderr)
+                sockets.enter_context(receiver)
                 ready, _, _ = select.select([receiver.stdout], [], [], 2.0)
                 if not ready:
-                    stop_process(receiver)
-                    _, receiver_error = receiver.communicate()
-                    self.fail(
-                        f"token {token}: receiver did not become ready: "
-                        f"{receiver_error.strip()}"
-                    )
+                    self.fail(f"token {token}: receiver did not become ready")
                 ready_line = receiver.stdout.readline().strip()
-                if ready_line != "READY":
-                    stop_process(receiver)
-                    _, receiver_error = receiver.communicate()
-                    self.fail(
-                        f"token {token}: receiver readiness was {ready_line!r}: "
-                        f"{receiver_error.strip()}"
-                    )
+                self.assertEqual(ready_line, b"READY", f"token {token}: receiver readiness")
 
-                source = self.runtime.net.get(path["source_host"])
-                stdout, stderr, status = source.pexec(
+                source = self.net.host(path["source_host"])
+                sender = source.exec(
                     [
                         sys.executable,
                         str(ROOT / "tools" / "source_route.py"),
                         *send_arguments,
-                    ]
+                    ],
+                    capture_output=True,
+                    check=False,
                 )
-                if status != 0:
+                if sender.returncode != 0:
+                    detail = (sender.stderr or sender.stdout).decode().strip()
                     self.fail(
-                        f"token {token}: sender failed with status {status}: "
-                        f"{stderr.strip() or stdout.strip()}"
+                        f"token {token}: sender failed with status {sender.returncode}: {detail}"
                     )
 
                 hard_deadline = time.monotonic() + 2.0
@@ -458,20 +433,20 @@ class PacketPathTest(unittest.TestCase):
                         )
 
                 receiver_output, receiver_error = receiver.communicate(timeout=3.0)
-                if receiver.returncode != 0:
+                status = receiver.wait()
+                if status != 0:
                     self.fail(
                         f"token {token}: receiver failed with status "
-                        f"{receiver.returncode}: {receiver_error.strip()}"
+                        f"{status}: {receiver_error.decode().strip()}"
                     )
                 delivered = [
-                    bytes.fromhex(line)
+                    bytes.fromhex(line.decode())
                     for line in receiver_output.splitlines()
                     if line.strip()
                 ]
                 return FrameCapture(frames, delivered)
             finally:
                 selector.close()
-                stop_process(receiver)
 
     def capture_path(self, path_name, token):
         path = PATHS[path_name]
